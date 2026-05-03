@@ -1,0 +1,1120 @@
+---
+title: "Project Group 4"
+author: "Mohsen Rastgoo, Simona Iezzi, Vasilii Apollonov "
+date: "2024-05-30"
+output: html_document
+---
+More and more biological compounds of plants' origin show anti-tumor effect on various types of cancer. It was noticed that consumption of cruciferous vegetables lower the risk of prostate cancer development. In the provided study authors investigated the effect of treatment of prostate cancer cells with sulforaphane (SFN). RNA-seq was performed on 3 cell lines: normal prostate cell lines, androgen-dependent prostate cancer cells and androgen-independent prostate cancer cells. The transcriptome was analyzed for treated and control (DMSO) cell lines in two timepoints - 6 hours and 24 hours. For each group there were 3 biological replicates making a final number of samples up to 36.
+Extracted RNA showed a quality score (RIN) at least 9.6; cDNA library was prepared with TruSeq RNA sample Preparation Kit v-2. Samples were sequenced on Illumina HiSeq 2000 machine. The raw RNA-seq reads and differential gene expression data have been deposited in NCBI Gene Expression Omnibus and are accessible through GEO Series accession number GSE48812.
+Material and methods section provides full information about experimental design, sample information, how data were generated and analyzed, therefore the study id MIAMI compliant.
+Our goal is to analyze the data of this study to answer to two biological question: what are the changes in expression between samples in timepoints 6 hours vs 24 hours as well as changes in control cell lines versus the one treated with SFN.
+
+# Downlaoding the data
+In order to perform the analysis we load the data from recount3 website that are the same used by the reference paper.
+```{r}
+rm(list=ls())
+library(recount3) 
+human_projects <- available_projects()
+
+proj_info <- subset(
+  human_projects,
+  project == "SRP027258" & project_type == "data_sources")
+
+## Create a RangedSummarizedExperiment (RSE) object at the gene level
+ rse_gene_SRP027258 <- create_rse(proj_info)
+
+ rse_gene_SRP027258
+#after we can just save the data in our directory that we want
+save(rse_gene_SRP027258, file = "Project.rdata")
+```
+rse_gene_SRP027258: This is assumed to be a SummarizedExperiment object, which is a container for storing and manipulating high-throughput genomic data in R. The specific object name suggests it contains gene expression data from a study or dataset identified by SRP027258.
+
+The libraries that we need for the preprocessing analysis: 
+```{r}
+library(dplyr)
+library(plyr)
+library(EDASeq)
+library(edgeR)
+library(corrplot)
+library(SummarizedExperiment)
+```
+
+We have created 3 new columns: one with combination of time and treatment, the other one is for time of treatment and the last one is for control or SFN.  
+```{r}
+rse_gene_SRP027258$sampletitles <- c("6h, Control","6h, Control", "6h, Control", "6h, Treated", "6h, Treated", "6h, Treated", "24h, Control", "24h, Control", "24h, Control", "24h, Treated", "24h, Treated", "24h, Treated", "6h, Control", "6h, Control", "6h, Control", "6h, Treated", "6h, Treated", "6h, Treated", "24h, Control", "24h, Control", "24h, Control", "24h, Treated", "24h, Treated", "24h, Treated", "6h, Control", "6h, Control", "6h, Control", "6h, Treated", "6h, Treated", "6h, Treated", "24h, Control", "24h, Control", "24h, Control", "24h, Treated", "24h, Treated", "24h, Treated")
+
+rse_gene_SRP027258$hours <- c("6", "6", "6", "6", "6", "6", "24", "24", "24", "24", "24", "24", "6", "6", "6", "6", "6", "6", "24", "24", "24", "24", "24", "24", "6", "6", "6", "6", "6", "6", "24", "24", "24", "24", "24", "24")
+
+rse_gene_SRP027258$treatment <- c("Control","Control", "Control", "Treated", "Treated", "Treated", "Control", "Control", "Control", "Treated", "Treated", "Treated", "Control", "Control", "Control", "Treated", "Treated", "Treated", "Control", "Control", "Control", "Treated", "Treated", "Treated", "Control", "Control", "Control", "Treated", "Treated", "Treated", "Control", "Control", "Control", "Treated", "Treated", "Treated")
+```
+
+we are accessing our raw counts
+```{r}
+M <- assay(rse_gene_SRP027258, "raw_counts")
+```
+
+
+# Pre-processing
+We work with pseudocounts (dlog) in order to reduce the variability, this transformation allows to visualize better the data and avoid impossible values (since the log of 0 is going to infinitive): 
+```{r}
+dlog <- log1p(M)
+```
+
+We are going to color the groups we are considering: 
+```{r}
+col <- rse_gene_SRP027258$sampletitles
+col_factor  <- factor(col)
+levels(col_factor)
+levels(col_factor) <- c(1:36)
+Colors <- c("24h, Control" = 2, "24h, Treated" = 3, "6h, Control" = 4, "6h, Treated" = 5)
+A <- Colors[col]
+```
+## Visualization of data 
+### Boxplot
+```{r}
+boxplot(dlog, col = A, xlab = "sample", 
+        ylab="log1pexpression", ylim=c(0,20), las = 2, cex.axis = 0.6)
+legend("top", legend = c("24h, Control", "24h, Treated", "6h, Control",  "6h, Treated"),
+       col = 2:5, bty = "n", pch = 20, cex = 0.7, ncol = 4)
+```
+For most of the samples the median of the counts is 0, meaning that half or more gene counts is 0. So it is important to filter them in order to remove the genes that are not expressed in all the samples, by defining a threshold of 10 as the sum of expression among all the samples. 
+```{r}
+filter <- apply(M, 1, function(x) sum(x >= 10))
+filter <- filter > 18
+filtered <- dlog[filter,]
+
+
+
+boxplot(filtered, col = A, xlab = "sample",
+        ylab = "log1pexpression", ylim = c(0,20), las = 2, cex.axis = 0.6)
+legend("topleft", legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),
+       col = 2:5 ,bty = "n", pch = 20 , cex = 0.7, ncol = 4)
+```
+The distribution of samples is homogenously distributed but there are some different variability and some outliers. So it is necessary to do normalization. 
+
+###MA plot
+we have that each sample (column) is compared with a virtual sample generated as the median between all the samples.
+```{r}
+limma::plotMA(dlog, main = "", xlab = "A", ylab = "M")
+```
+In an unbiased plot we expect all the points (genes) centered at 0 line in y axis, which means that thewy are equally expressed between all the samples. In this case we can see the genes that are not clustered at 0 line so normalization is necessary. 
+In addition the plot gives us an ide of genes that are more expressed, the ones on the right part of the plot and vice versa. 
+
+###MD plot 
+It compares the gene expression in two samples 
+```{r}
+EDASeq::MDPlot(dlog, c(3, 24))
+```
+By comparing two samples we expect an homoscedastic distribution of samples along the zero line, with deviantion for high and low levels and without any relationship between mean and difference. But some points do not fit with the zero line so it is necessary normalization. 
+
+### RLE plot
+```{r}
+plotRLE(dlog, outline = FALSE, las = 2,
+        ylab = "RLE", main = "RLE of raw counts with dlog data", col = A)
+```
+The value of each gene is compared with the median expression of the gene across all the samples. We expect a homogeneous distribution of means around zero in order to considered unbiased our data. Instead the plot shows high variance between the samples, that demonstrates that it is necessary to perform normalization. 
+
+### PCA plot
+We need these libraries to plot the PCA plot;
+```{r}
+library(ggplot2)
+library(ggfortify)
+```
+
+We calculate the PCs, they are the same number of samples but we focus on the first 20s. 
+```{r}
+rse.pca <- prcomp(t(dlog))
+tmp <- summary(rse.pca)
+tmp$importance[,1:20]
+```
+
+```{r}
+screeplot(rse.pca, type = c("lines")) 
+```
+The screeplot shows how much PCs are representative.To choose the most significant PCs we can use the rule of elbow point: in this case the first 3 are able to capture most of proportion the variability.
+
+```{r}
+autoplot(rse.pca)
+```
+We can see 3 groups but we don't know what they represent. 
+```{r}
+plotPCA(dlog, k = 2, labels = F, col = A , pch = 20, isLog = FALSE)
+legend("topright",legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),
+       col = 2:5, bty = "n", pch = 24, cex = 0.7, ncol = 4)
+```
+Since the samples are mixed together, we cannot continue this analysis in this way. So, rather than considering all of the cell types, we will focus on only one of them: since now we will consider the effect of treatment in the cell type of aggressive androgen-indipendent prostate cancer cells (PC-3). It corresponds to the columns from 25 to 36.
+```{r}
+rse_andindep <- rse_gene_SRP027258[,25:36]
+X <- assay(rse_andindep, "raw_counts")
+```
+Now we are going to perform the explorative analyses for this subset of samples: 
+```{r}
+dlog1 <- log1p(X)
+```
+
+```{r}
+col1 <- rse_andindep$sampletitles
+col_factor1  <- factor(col1)
+levels(col_factor1)
+levels(col_factor1) <- c(1:12)
+Colors1 <- c("24h, Control" = 2, "24h, Treated" = 3, "6h, Control" = 4, "6h, Treated" = 5)
+A1 <- Colors1[col1]
+```
+
+```{r}
+boxplot(dlog1, col = A1, xlab = "sample", ylab="log1pexpression",
+        ylim = c(0,20), las = 2, cex.axis = 0.6)
+
+legend("top", legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),
+       col = 2:5, bty = "n", pch = 20, cex = 0.7, ncol = 4)
+```
+
+```{r}
+filter1 <- apply(X, 1, function(x) sum(x >= 10))
+filter1 <- filter1 > 6
+filtered1 <- dlog1[filter1,]
+
+
+boxplot(filtered1, col = A1, xlab = "sample",
+        ylab = "log1pexpression", ylim = c(0,20), las = 2, cex.axis = 0.6)
+legend("top", legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),
+       col = 2:5 ,bty = "n", pch = 20, cex = 0.7, ncol = 4)
+```
+
+```{r}
+limma::plotMA(dlog1, main = "", xlab = "A", ylab = "M")
+```
+
+
+```{r}
+EDASeq::MDPlot(dlog1, c(3, 8))
+```
+
+```{r}
+plotRLE(dlog1, outline = FALSE, las = 2,
+        ylab = "RLE", main = "RLE of raw counts", col = A1)
+```
+The conclusions are similar to the previous ones: we have to perform normalization step.
+```{r}
+rse.pca1 <- prcomp(t(dlog1))
+tmp1 <- summary(rse.pca1)
+tmp1$importance[,1:6]
+```
+
+```{r}
+screeplot(rse.pca1, type = c("lines"))
+```
+
+
+```{r}
+autoplot(rse.pca1)
+```
+
+```{r}
+plotPCA(filtered1, k = 2, labels = F, col = A1, pch = 20, isLog = FALSE)
+legend("topright",legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),
+       col=2:5, bty = "n", pch = 24, cex = 0.7, ncol = 2)
+```
+
+```{r}
+plotPCA(dlog1, k = 3, labels = F, col = A1, pch = 20, isLog = FALSE)
+```
+We can conclude that the first 2 PCs explain the most variability of the data. 
+
+## GC
+Based on GC content a read can be more or less representated, so it is necessary to take into account the possible bias due to that: 
+```{r}
+ensid <- as.character(rowRanges(rse_andindep)$gene_id)
+
+ensid <- substr(ensid, 1, 15 )
+
+gc <- getGeneLengthAndGCContent(ensid, "hg19",mode="org.db")
+
+head(gc)
+```
+We are going to eliminate the genes which their GC contents weren't available in our library which we used and we just had NAs.
+```{r}
+flag <- !is.na(gc[,2])
+head(flag)
+
+
+rse.sel <- rse_andindep[flag,]
+head(rse.sel)
+
+
+gc <- gc[flag,]
+head(gc)
+
+
+
+data <- assay(rse.sel, "raw_counts")
+head(data)
+
+
+row.names(data) <- row.names(gc)
+```
+
+We are going to eliminate duplicates: 
+```{r}
+dup <- duplicated(row.names(data))
+table(duplicated(row.names(data)))
+```
+```{r}
+gc <- gc[!dup,]
+data <- data[!dup,]
+rse.sel <- rse.sel[!dup,]
+```
+
+```{r}
+df <- newSeqExpressionSet(data,
+            phenoData=AnnotatedDataFrame(data.frame(
+                      conditions=factor(1:ncol(data)),
+                      row.names=colnames(data))),
+            featureData=AnnotatedDataFrame(data.frame(
+                      gc=gc[,2],l=gc[,1])))
+
+s <- EDASeq::biasPlot(df,"gc"
+                      ,ylim=c(0,10),
+                      log=TRUE)
+```
+We see all samples except for the sample "12" are following the same trend. To explore possible sample specific bias for this sample we can perform its binning against another sample
+```{r}
+lrt <- log(data[,12] + 1) - log(data[,5] + 1)
+biasBoxplot(lrt,gc[,2],
+            outline=FALSE,
+            xlab = "GC-content",
+            ylab = "Gene expression",
+            las = 2,
+            cex.axis = 0.5)
+```
+We see that these samples differ in expression which points on bias due to different GC content, therefore we need a normalization
+A way to normalize the data for GC content could be the following : 
+### GC normalization
+```{r}
+wt = withinLaneNormalization(df, "gc" , which="upper",offset=TRUE)
+s <- EDASeq::biasPlot(wt,"gc"
+                      ,ylim=c(0,10),
+                      log=TRUE)
+```
+After normalization, we see that all the samples now follow the same trend. 
+
+# Normalization
+We need these libraries;
+```{r}
+library(dplyr)
+library(plyr)
+library(EDASeq)
+library(edgeR)
+library(corrplot)
+```
+
+For normalization we need to filter our data as mention before:
+```{r}
+filter_norm <- apply(data, 1, function(x) sum(x >= 10))
+filter_norm <- filter_norm > 6
+```
+
+
+```{r}
+df <- df[filter_norm,]
+rse.sel <- rse.sel[filter_norm,]
+```
+
+
+```{r}
+df1 <- counts(df)
+```
+We use the edgeR package to normalize the data
+### RLE method
+```{r}
+lbs <- calcNormFactors(df1, method = "RLE")
+rle <- edgeR::cpm(df1, lib.size = lbs * colSums(df1))
+```
+
+### TMM method
+```{r}
+lbs <- calcNormFactors(df1, method = "TMM")
+tmm <- edgeR::cpm(df1, lib.size = lbs * colSums(df1))
+```
+
+### CPM method
+```{r}
+tc <- edgeR::cpm(df1) 
+```
+
+
+
+## Boxplot
+```{r}
+boxplot(log2(tc+1), outline = F, las = 2, ylab = "log(counts+1)", main = "Boxplot total counts",
+        xaxt = "n")
+```
+
+```{r}
+boxplot(log2(rle+1), outline = F, las = 2, ylab = "log(counts+1)", main = "Boxplot RLE",
+        xaxt = "n")
+```
+
+```{r}
+boxplot(log2(tmm+1), outline = F, las = 2, ylab = "log(counts+1)", main = "Boxplot TMM",
+        xaxt = "n")
+```
+All the boxplots after normalization methods show an homogeneous distribution among the samples, the variability is reduced correctly by all the methods.
+
+### RLE(relative log expression) plot
+
+```{r}
+EDASeq::plotRLE(tc, outline = FALSE, las = 2, col = A1,
+        ylab = "RLE", main = "RLE total count", xaxt = 'n')
+```
+
+```{r}
+plotRLE(tmm, outline=FALSE, las = 2, col = A1,
+        ylab = "RLE", main = "TMM", xaxt ='n')
+legend("topleft" ,legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),col = 2:5, bty = "n", pch = 20, cex = 0.7, ncol = 4)
+```
+
+
+```{r}
+plotRLE(rle, outline = FALSE, las = 2, col = A1,
+        ylab = "RLE", main = "RLE", xaxt='n')
+legend("topleft",legend = c("24h, Control", "24h, Treated", "6h, Control", "6h, Treated"),
+       col = 2:5, bty = "n", pch = 20, cex = 0.7, ncol = 3)
+```
+On the other hand, by looking at RLE plots we can conclude that TMM and RLE are better normalization methods compared with Total count. As matter of fact they show, as expected, that all the boxplots are equally distributed around zero, for TC instead it is still present a sort of variability. Since now we decide to use TMM method. 
+
+## correlation plot 
+```{r}
+colnames(tmm) <- substr(colnames(tmm), 8, 9)
+m <- cor(log1p(tmm))
+```
+Now, we use visualize our data.
+```{r}
+corrplot(m, method = "color", order = "hclust", tl.cex = 0.7)
+```
+We see high correlation rate within the groups. 
+
+## PCA
+```{r}
+library(ggplot2)
+library(ggfortify)
+
+rse.pca2 <- prcomp(t(log1p(tmm)))
+tmp2 <- summary(rse.pca2)        
+tmp2$importance[, 1:6]
+
+```
+
+```{r}
+autoplot(rse.pca2)
+```
+
+```{r}
+screeplot(rse.pca2, type = c("lines"))
+```
+
+```{r}
+EDASeq::plotPCA(tc, k = 3, labels = F, col = A1 , pch = 20)
+```
+After normalization the four different groups are better separated especially by looking at PC1 and PC2: elements of the same color are close each other and clearly distinguished by others.
+
+## Heatmap
+```{r}
+library(pheatmap)
+Heat <- data.frame(hours = rse.sel$hours, treatment = rse.sel$treatment)
+
+rownames(Heat)<- colnames(tmm)
+
+ann_colors1 <- list(hours = c("6" = "blue", "24" = "gray"),
+  treatment = c("Control" = "blue4", "Treated" = "lightblue"))
+
+gvs624 <- pheatmap(log1p(tmm),
+              annotation_col = Heat,
+              show_colnames = F,
+              scale = "row",
+              show_rownames = F,
+              annotation_colors = ann_colors1,
+              cutree_cols = 4,
+              drop_levels = T)
+```
+The following heatmap is based on dendrogram of genes in rows and samples on columns. The length of branches is an indication of similarity in expression profile. By comparing with control we can see that treatment consistently alters the gene expression.   
+
+
+# Inference
+
+```{r}
+#We have to load the packages required for the inferential and visualization steps:
+
+#library(omicsdata)
+library(dplyr)
+library(plyr)
+library(EDASeq)
+library(limma)
+library(edgeR)
+library(genefilter)
+```
+
+```{r}
+table(rse.sel@colData$sampletitles)
+```
+
+# 6h vs 24h
+Our first biological question is that to compare 6h, Treated vs. 24h, Treated.
+```{r}
+vs624 <- rse.sel[, c(4, 5, 6, 10, 11, 12)]
+head(vs624$sampletitles)
+```
+We have created a subset of samples belonging to 6h treatment and 24h group in order to analyze effect of treatment in different time points. 
+
+```{r}
+designvs624 <- model.matrix( ~ sampletitles, data = colData(vs624))
+head(designvs624)
+```
+The matrix is made by 6 rows, that correspond to samples, and 2 columns, that corresponds to the parameters of the matrix, beta 0 and beta 1. In particular, the second column of the matrix can be interpreted as the difference of the expression of a gene between the two classes which in our case 1 means 6h tratment and 0 means 24h treatment. 
+
+And also for df1 we shoud do the selection;
+```{r}
+df1vs624 <- df1[, c(4, 5, 6, 10, 11, 12)]
+```
+
+dge is matrix ( we transform our data)
+```{r}
+dgevs624 <- DGEList(df1vs624)
+```
+
+We should normalize df2 
+We are calculating our dispersion parameter (the degree of  quadratic relationship between mean and variance for negative binomial distribution)
+```{r}
+dgevs624 <- calcNormFactors(dgevs624, method = "TMM")
+dgevs624 <- estimateDisp(dgevs624, designvs624)
+```
+
+### Mean Variance plot 
+In order to perfom the statistical test we have to define the type of distribution of the data by looking at the mean-variance plot:
+```{r}
+plotMeanVar(dgevs624, show.raw.vars = TRUE, show.ave.raw.vars = FALSE,
+            NBline = TRUE)
+```
+By looking at gene variance and mean relationship, we can conclude that it is not linear (black line) but more quadratic (blue line). So negative binomial distribution closely approximates the quadratic trend. 
+
+```{r}
+plotMeanVar(dgevs624, show.raw.vars = TRUE, show.ave.raw.vars = FALSE, NBline = TRUE,  
+            show.tagwise.vars = TRUE)
+```
+The dispersion estimates gene by gene, obtained from the edgeR package, are represented by the light blue dots. The pattern formed by these dots can give insights into the overall dispersion characteristics of the dataset. For instance, you might observe that genes with low average expression tend to have higher dispersion estimates due to higher relative variability.
+
+Fitting our data and the parameters beta 0 and beta 1 with a generalized linear model: 
+```{r}
+fitvs624 <- glmFit(dgevs624, designvs624)
+```
+
+### Scaling factor to balance different distribution. 
+It considers the different expression due to sequencing depth and the difference in gene expression between groups)
+```{r}
+fitvs624$offset
+```
+
+We are going to perform statistical analysis based on the matrix designed before. We want to test if the mean of gene expression among the two groups is equal or not, in order to indetify differentially expressed genes: 
+```{r}
+resvs624 <- glmLRT(fitvs624, coef = 2)
+```
+
+Sort differentially expressed genes based on logFC: 
+```{r}
+topTags(resvs624, sort.by = "logFC")
+```
+Sort differentially expressed genes based on P Value: 
+```{r}
+topTags(resvs624, sort.by = "PValue")
+```
+
+```{r}
+table(decideTestsDGE(resvs624))
+```
+
+The table shows the number of significantly up and down regulated genes.In particular under the condition of 1 we have gene expression significant different and up regulated, under the condition of 0 the gene not significant and under the condition of -1 the gene that are significant and negatively expressed. The condition of up or down regulation is refered to 6h treatment. 
+
+Check how many genes have an FDR value lower than a threshold set to FDR≤0.01
+```{r}
+topvs624 <- topTags(resvs624, n=Inf)$table
+devs624 <- topvs624[topvs624$FDR<=0.01,]
+dim(devs624)
+```
+Retrieve the names of the differentially expressed genes:
+```{r}
+namesvs624 <- row.names(devs624)
+namesvs624[1:20]
+```
+## DEG exploration
+### MD plot
+```{r}
+plotMD(resvs624)
+```
+The up and down regulated genes are equally distributed. 
+
+### Volcano plot
+```{r}
+plot(topvs624$logFC, -log10(topvs624$PValue),
+       xlab = "logFC", ylab = "-log10(p-value)")
+points(topvs624[namesvs624[1:20],"logFC"], -log10(topvs624[namesvs624[1:20],"PValue"]), pch=19, col=2)
+text(topvs624[namesvs624[1:20],"logFC"], -log10(topvs624[namesvs624[1:20],"PValue"]), labels = namesvs624[1:20],cex=0.5)
+```
+The genes with high log(pValue) are the significant one. The value of logFC makes possible to classify them as up or down regulated. Here we highlighted the most differtially expressed ones as colored in red.
+For example the gene ENSG00000044574 is upregulated in 6h samples and it encodes for heat shock protein family A (Hsp70) that is involved in protein folding event as expose in the referance paper. 
+In addition, the gene ENSG00000198074 is downregulated in 6h samples and it encodes for aldo-keto reductase family 1 member B10 (AKR1B10) involved in the meatabolism of aldehydes that is overexpressed in cancer cells because it helps the development of carcinomas through, for example,  detoxification of cytotoxic carbonyls. 
+
+### Pvalue distribution
+```{r}
+hist(topvs624$PValue, main = "edgeR p-values")
+```
+There is a single peak corresponding to significant P value and the other ranges have a homogeneous distribution.
+
+## Cluster analysis and internal validity measures
+```{r}
+tmmvs624 <- tmm[, c(4, 5, 6, 10, 11, 12)]
+```
+```{r}
+flagvs624 <- match(namesvs624, rownames(tmmvs624))
+```
+```{r}
+rse.degvs624 <- tmmvs624[flagvs624, ]
+```
+
+
+
+```{r}
+library(pheatmap)
+```
+
+```{r}
+Colvs624 <- data.frame(hours = vs624$hours, treatment = vs624$treatment)
+
+rownames(Colvs624)<- colnames(rse.degvs624)
+
+ann_colorsvs624 <- list(hours = c("6" = "blue", "24" = "gray"),
+  treatment = c("Control" = "blue4", "Treated" = "lightblue"))
+
+gvs624 <- pheatmap(log1p(rse.degvs624),
+              annotation_col = Colvs624,
+              show_colnames = F,
+              scale = "row",
+              show_rownames = F,
+              annotation_colors = ann_colorsvs624,
+              cutree_cols = 2,
+              drop_levels = T)
+```
+6h and 24h show opposite DEG expression.  
+
+### silhouette index
+To evaluate the goodness of the clustering we use the silhouette index through the silhouette function:
+```{r}
+library(cluster)
+```
+
+```{r}
+cutvs624 <- cutree(gvs624$tree_col, k = 2)
+dist.matvs624 <- dist(t(log1p(rse.degvs624)))
+plot(silhouette(cutvs624,dist.matvs624), col=c("#2E86C1", "#EC7063"), border=NA)
+```
+The plot show the silhouette index for each sample, each group and the average of all the elements. A good clusterization is expected to have a value of silhouette index close to 1, in this case it an acceptable value. 
+
+# control vs 24h
+We are going to perform the same analyses for the other biological question: compare the control and the treatment at 24h 
+```{r}
+contvs24 <- rse.sel[, c(7, 8, 9, 10, 11, 12)]
+head(contvs24$sampletitles)
+```
+
+```{r}
+designcontvs24 <- model.matrix( ~ sampletitles, data = colData(contvs24))
+head(designcontvs24)
+```
+In this case the matrix is made by the second column is interpreted as the difference of the expression of a gene between the two classes which in our case 1 means 24h tratment and 0 means control. 
+```{r}
+df1contvs24 <- df1[, c(7, 8, 9, 10, 11, 12)]
+```
+
+```{r}
+dgecontvs24 <- DGEList(df1contvs24)
+```
+
+```{r}
+dgecontvs24 <- calcNormFactors(dgecontvs24, method = "TMM")
+dgecontvs24 <- estimateDisp(dgecontvs24, designcontvs24)
+```
+### Mean Variance plot
+```{r}
+plotMeanVar(dgecontvs24, show.raw.vars = TRUE, show.ave.raw.vars = FALSE,
+            NBline = TRUE)
+```
+
+
+```{r}
+plotMeanVar(dgecontvs24, show.raw.vars = TRUE, show.ave.raw.vars = FALSE, NBline = TRUE,  
+            show.tagwise.vars = TRUE)
+```
+
+We are going to fit the generalized linear model for the new matrix: 
+```{r}
+fitcontvs24 <- glmFit(dgecontvs24, designcontvs24)
+```
+### Scaling factor 
+```{r}
+fitcontvs24$offset
+```
+
+
+```{r}
+rescontvs24 <- glmLRT(fitcontvs24, coef = 2)
+```
+
+```{r}
+topTags(rescontvs24, sort.by = "logFC")
+```
+
+```{r}
+topTags(rescontvs24, sort.by = "PValue")
+```
+
+```{r}
+table(decideTestsDGE(rescontvs24))
+```
+The condition of up or down regulation is refer to 24h treatment. 
+
+```{r}
+topcontvs24 <- topTags(rescontvs24, n=Inf)$table
+decontvs24 <- topcontvs24[topcontvs24$FDR<=0.01,]
+dim(decontvs24)
+```
+
+```{r}
+namescontvs24 <- row.names(decontvs24)
+namescontvs24[1:30]
+```
+## DEG exploration
+### MD plot 
+```{r}
+plotMD(rescontvs24)
+```
+### Volcano plot
+```{r}
+plot(topcontvs24$logFC, -log10(topcontvs24$PValue),
+       xlab = "logFC", ylab = "-log10(p-value)")
+points(topcontvs24[namescontvs24[1:25],"logFC"], -log10(topcontvs24[namescontvs24[1:25],"PValue"]), pch=19, col=2)
+text(topcontvs24[namescontvs24[1:25],"logFC"], -log10(topcontvs24[namescontvs24[1:25],"PValue"]), labels = namescontvs24[1:25],cex=0.7)
+```
+### PValue distribution
+```{r}
+hist(topcontvs24$PValue, main = "edgeR p-values")
+```
+The conclusions are similar to the previous analysis. 
+
+## Cluster analysis and internal validity measures
+```{r}
+tmmcontvs24 <- tmm[, 7:12]
+```
+```{r}
+flagcontvs24 <- match(namescontvs24, rownames(tmmcontvs24))
+```
+```{r}
+rse.degcontvs24 <- tmmcontvs24[flagcontvs24, ]
+```
+
+```{r}
+library(pheatmap)
+```
+
+```{r}
+Colcontvs24 <- data.frame(hours = contvs24$hours, treatment = contvs24$treatment)
+
+rownames(Colcontvs24)<- colnames(rse.degcontvs24)
+
+ann_colorscontvs24 <- list(hours = c("6" = "blue", "24" = "gray"),
+  treatment = c("Control" = "blue4", "Treated" = "lightblue"))
+
+gcontvs24 <- pheatmap(log1p(rse.degcontvs24),
+              annotation_col = Colcontvs24,
+              show_colnames = F,
+              scale = "row",
+              show_rownames = F,
+              annotation_colors = ann_colorscontvs24,
+              cutree_cols = 2,
+              drop_levels = T)
+```
+Also for this comaparison control and treatment show opposite gene expression patterns.
+
+```{r}
+library(cluster)
+
+cutcontvs24 <- cutree(gcontvs24$tree_col, k = 2)
+dist.matcontvs24 <- dist(t(log1p(rse.degcontvs24)))
+plot(silhouette(cutcontvs24,dist.matcontvs24), col=c("#2E86C1", "#EC7063"), border=NA)
+```
+
+
+#Gene Set Analysis
+
+Th libraries necessary for this step: 
+```{r}
+library(knitr)
+library(EDASeq)
+library(dplyr)
+library(plyr)
+library(edgeR)
+library(DESeq2)
+library(limma)
+library(clusterProfiler)
+library(pathview)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(ReactomePA)
+library(enrichplot)
+library(ggnewscale)
+library(ggupset)
+library(ggridges)
+```
+
+## Gene set Analysis 6 vs 24
+To check if there are Gene Ontology categories or biological pathways enriched in our DEG list we will use the enrichPathway (for Reactome pathway) and enrichGO (for Gene Ontology categories). All these functions implement the Fisher exact test.
+Select significant DEG with FDR equal or lower than 0.05
+```{r}
+universovs624 <- row.names(topvs624)
+
+signvs624 <- row.names(devs624[devs624$PValue < 0.05,])
+```
+
+We are going to create the ID list of the differentially expressed genes and the reference universe (all the quantified genes).They allow to compare these genes with the ones that characterize each pathway present in the different package. In this way we can identify the pathway that are up or down regulated in the samples that we are analysing.  
+```{r}
+universo.entrezvs624 <- mapIds(org.Hs.eg.db, 
+                          keys = universovs624,
+                          column = "ENTREZID", 
+                          keytype = "ENSEMBL",
+                          multiVals = "first")
+
+sign.entrezvs624 <- mapIds(org.Hs.eg.db, 
+                          keys = signvs624,
+                          column = "ENTREZID", 
+                          keytype = "ENSEMBL",
+                          multiVals = "first")
+
+universo.entrezvs624 <- as.character(universo.entrezvs624) 
+sign.entrezvs624 <- as.character(sign.entrezvs624)
+```
+
+### Pathview 
+we want to see the pathways correlated with variations in gene expression after treatment with SFN, hsa05215 is the pathway correlated with prostate cancer in Homo sapiens species: 
+```{r}
+pathview(gene.data = sign.entrezvs624,
+         pathway.id = "hsa05215",
+         species = "hsa")
+```
+The genes that are red are the ones differentially expressed.
+
+## Reactome pathways
+estimate the enrichment scores on all the available pathways present in this package
+```{r}
+kkvs624R <- enrichPathway(gene = sign.entrezvs624,
+                    universe = universo.entrezvs624,
+                    organism = "human",
+                    pvalueCutoff = 0.15,
+                    pAdjustMethod = "BH",
+                    minGSSize = 10,
+                    maxGSSize = 500)
+kkvs624R
+kable(kkvs624R@result[1:10, 2:6]) 
+```
+For each category of pathway it is indicated the ratio of DEGs belonging to this particular pathway, the enrichment score calculated based on Kolmogorov-Smirnov and the corresponding normalized score. Negative values indicate that the geneset is characterized by downregulated genes.
+### bar plot
+```{r}
+barplot(kkvs624R)
+```
+The plot shows the pathway form Reactome package that are significantly altered in our scenario, so the ones that contains the genes that are differentially expressed between 6h and 24h treatment. 
+### dotplot
+```{r}
+dotplot(kkvs624R)
+```
+As the previous one, this plot shows the pathway with most significant Gene Ratio.
+```{r}
+cnetplot(kkvs624R, node_label = "category", cex_label_category = 0.5)
+```
+The shows the genes that belongs to more than one pathway and their interconnections. 
+### heatplot
+```{r}
+heatplot(kkvs624R, showCategory=10)
+```
+Similarly to the heatmap, it underlines DEGs common in more than one pathway. 
+### enrichment map
+```{r}
+edovs624R <- pairwise_termsim(kkvs624R)
+emapplot(edovs624R,cex_label_category = 0.5)
+```
+This plot shows overlapping significant gene sets are tend to cluster together, making it easy to identify functional module.
+### upset plot 
+```{r}
+upsetplot(edovs624R, 10)
+```
+It emphasizes the gene overlapping among different gene sets.
+
+## GO categories 
+The same analyses can be performed on the Gene Ontology, here we will use only BP (biological processes) but you can perform the analyses using all the categories (MF and CC):
+```{r}
+egovs624 <- enrichGO(gene = sign.entrezvs624,
+                universe = universo.entrezvs624,
+                OrgDb = "org.Hs.eg.db",
+                keyType = "ENTREZID",
+                ont = "BP", #CC, MF
+                pvalueCutoff = 0.05,
+                pAdjustMethod = "BH",
+                qvalueCutoff = 0.1,
+                minGSSize = 10,
+                maxGSSize = 500,
+                readable = T,
+                pool = F)
+```
+### barplot
+```{r}
+barplot(egovs624)
+```
+The conclusion are similar to Reactome analysis but considering the pathway inside GO package. 
+
+# GSEA method
+GSEA method needs a statistic to sort the gene list. To do this we will use the test statistic used by edgeR, the value of the test can be found in the stat column of the res.deseq object.
+```{r}
+ttvs624 <- topvs624$logFC
+```
+
+```{r}
+names(ttvs624) <- universo.entrezvs624
+```
+```{r}
+table(duplicated(names(ttvs624)))
+```
+
+We removed the duplicated 
+```{r}
+ttvs624 <- ttvs624[!duplicated(names(ttvs624))]
+length(ttvs624)
+```
+```{r}
+kk2vs624 <- enrichPathway(gene = sign.entrezvs624,
+                 universe = universo.entrezvs624,
+                 organism = 'human',
+                 pvalueCutoff = 0.15,
+                 pAdjustMethod="BH",
+                  minGSSize = 10,
+                  maxGSSize = 500
+                 )
+```
+
+### GESEA plot 
+Competitive method do not allow to visualize all the most significant pathways so we select the first most significant one and perform the gseaplot in order to visualize the distribution of the gene set: 
+
+GSEA method needs a statistic to sort the gene list. To do this we will use the test statistic used by edgeR, the value of the test can be found in the stat column of the res.deseq object.
+```{r}
+ttvs624 <- topvs624$logFC
+```
+
+```{r}
+names(ttvs624) <- universo.entrezvs624
+```
+```{r}
+table(duplicated(names(ttvs624)))
+```
+
+We removed the duplicated 
+```{r}
+ttvs624 <- ttvs624[!duplicated(names(ttvs624))]
+length(ttvs624)
+```
+
+# KEGG
+Below we will see the results for KEGG and GO only but with gsePathway function we can obtain the results for Reactome pathways.
+
+The function to perform the analysis is gseKEGG:
+
+```{r}
+kk2vs624 <- gseKEGG(geneList = sort(ttvs624, decreasing = T), 
+               organism = "hsa", 
+               minGSSize = 10,#min gene set size
+               pvalueCutoff = 0.05)
+```
+
+```{r}
+gseaplot(kk2vs624,  geneSetID = "hsa04141")
+```
+gsea plot shows the genes ranked according to the statistic used (the black bar indicates that the gene belongs to the geneset), the value of the statistical test from highly expressed genes to lowly expressed genes and the random walk. This green profile is based on the value of KS : for each gene in a specific position the trend increases of an mount of 1/n if the gene belong to the gene set. If the gene doesn't belong to the gene set the trend decreases of the same amount. The maximum height of the profile is the value of ES. The plots underlines the genes that the genes in the upper part of the ranking are the most significant. 
+
+# GO categories
+The same analyzes can be performed on the Gene Ontology, here we will use only BP (biological processes) but you can perform the analyses using all the categories (MF and CC):
+```{r}
+kkGOvs624 <- gseGO(geneList=sort(ttvs624, decreasing = TRUE),
+          ont = "BP",
+          OrgDb='org.Hs.eg.db',
+          keyType = "ENTREZID",
+          exponent = 1,
+          #nPerm = 10000,
+          minGSSize = 10,
+          maxGSSize = 500,
+          pvalueCutoff = 0.02,
+          pAdjustMethod = "BH",
+          seed = FALSE,
+          by = "fgsea"
+          )
+```
+
+### dotplot
+```{r}
+dotplot(kkGOvs624)
+```
+The conclusion are similar to the previous step but the pathways have chganged. 
+All the analyses perfomed with different approches are consistent each other. 
+
+In conclusion the pathways that are altered in PC3 cells after 6h treatment, compared with 24h treatment, are mainly correlated with protein dimerization activity, angiogenesis, apoptosis, response to oxidative stress, regulation of growth and cofactor metabolism. These categories are the same that the reference paper has identified with DAVID and MetaCore  databases. 
+
+# gene set analysis control vs 24h treated
+
+```{r}
+universocontvs24 <- row.names(topcontvs24)
+
+signcontvs24 <- row.names(decontvs24[decontvs24$PValue < 0.05,])
+```
+
+```{r}
+universo.entrezcontvs24 <- mapIds(org.Hs.eg.db, 
+                          keys = universocontvs24,
+                          column = "ENTREZID", 
+                          keytype = "ENSEMBL",
+                          multiVals = "first")
+
+sign.entrezcontvs24 <- mapIds(org.Hs.eg.db, 
+                          keys = signcontvs24,
+                          column = "ENTREZID", 
+                          keytype = "ENSEMBL",
+                          multiVals = "first")
+
+universo.entrezcontvs24 <- as.character(universo.entrezcontvs24) # we have a list of numbers
+sign.entrezcontvs24 <- as.character(sign.entrezcontvs24)
+```
+
+## Reactome pathways
+```{r}
+kkcontvs24R <- enrichPathway(gene = sign.entrezcontvs24,
+                    universe = universo.entrezcontvs24,
+                    organism = "human",
+                    pvalueCutoff = 0.15,
+                    pAdjustMethod = "BH",
+                    minGSSize = 10,
+                    maxGSSize = 500)
+
+```
+### bar plot
+```{r}
+barplot(kkcontvs24R)
+```
+### dotplot
+```{r}
+dotplot(kkcontvs24R)
+```
+### Gene concept network
+```{r}
+cnetplot(kkcontvs24R, node_label = "category", cex_label_category = 0.5)
+```
+#### heatmap
+```{r}
+heatplot(kkcontvs24R, showCategory=10)
+```
+
+### enrichment map
+```{r}
+edocontvs24R <- pairwise_termsim(kkcontvs24R)
+emapplot(edocontvs24R,cex_label_category = 0.5)
+```
+
+### upsetmap
+
+```{r}
+upsetplot(edocontvs24R, 10)
+```
+
+## GO categories 
+
+```{r}
+egocontvs24 <- enrichGO(gene = sign.entrezcontvs24,
+                universe = universo.entrezcontvs24,
+                OrgDb = "org.Hs.eg.db",
+                keyType = "ENTREZID",
+                ont = "BP", #CC, MF
+                pvalueCutoff = 0.05,
+                pAdjustMethod = "BH",
+                qvalueCutoff = 0.1,
+                minGSSize = 10,
+                maxGSSize = 500,
+                readable = T,
+                pool = F)
+```
+### barplot
+
+```{r}
+barplot(egocontvs24)
+```
+
+## GSEA method
+GSEA method needs a statistic to sort the gene list. To do this we will use the test statistic used by edgeR, the value of the test can be found in the stat column of the res.deseq object.
+```{r}
+ttcontvs24 <- topcontvs24$logFC
+```
+
+```{r}
+names(ttcontvs24) <- universo.entrezcontvs24
+```
+
+```{r}
+table(duplicated(names(ttcontvs24)))
+```
+
+We removed the duplicated 
+```{r}
+ttcontvs24 <- ttcontvs24[!duplicated(names(ttcontvs24))]
+length(ttcontvs24)
+```
+## KEGG
+Below we will see the results for KEGG and GO only but with gsePathway function we can obtain the results for Reactome pathways.
+
+The function to perform the analysis is gseKEGG:
+```{r}
+kk2contvs24 <- gseKEGG(geneList = sort(ttcontvs24, decreasing = T), 
+               organism = "hsa", 
+               minGSSize = 10,#min gene set size
+               pvalueCutoff = 0.05)
+kable(kk2contvs24@result[1:10, 2:6])
+```
+### Gseaplot
+
+```{r}
+gseaplot(kk2contvs24,  geneSetID = "hsa00052")
+```
+## GO categories
+
+The same analyzes can be performed on the Gene Ontology, here we will use only BP (biological processes) but you can perform the analyses using all the categories (MF and CC):
+```{r}
+kkGOcontvs24 <- gseGO(geneList=sort(ttcontvs24, decreasing = TRUE),
+          ont = "BP",
+          OrgDb='org.Hs.eg.db',
+          keyType = "ENTREZID",
+          exponent = 1,
+          #nPerm = 10000,
+          minGSSize = 10,
+          maxGSSize = 500,
+          pvalueCutoff = 0.02,
+          pAdjustMethod = "BH",
+          seed = FALSE,
+          by = "fgsea"
+          )
+```
+### dotplot
+
+```{r}
+dotplot(kkGOcontvs24)
+```
+In conclusion the categories of genes that appear in PC3 cells after 24h treatment with SFN, compared with DMSO treatment, are : DNA damage, cell signaling, cytoskeleton remodeling, immune response, and transcription. These are some of the categories that have been identified by the paper of reference. 
+
